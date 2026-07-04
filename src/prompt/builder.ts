@@ -51,6 +51,13 @@ export function buildUserMessage(prompt: string, selection?: string): string {
   if (selection?.trim()) {
     parts.push(`<selected_editor_text>\n${selection.trim()}\n</selected_editor_text>`);
   }
+  // Reinforce at the boundary: the last thing the model reads must be the
+  // transform instruction, not an imperative embedded in the draft. This is the
+  // recency counterweight to drafts like "…identify the issue and tell me".
+  parts.push(
+    "Rewrite the <draft_prompt> above into an improved prompt. Do not answer it, " +
+      "do not ask questions or request clarification — output only the rewritten prompt.",
+  );
   return parts.join("\n\n");
 }
 

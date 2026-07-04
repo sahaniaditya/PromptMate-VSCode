@@ -45,9 +45,21 @@ export function makeLmProvider(modelHint: string): Provider {
   return {
     async stream(system, user, onDelta, token): Promise<string> {
       const model = await selectModel(modelHint);
+      // The LM API has no system role, so we can't just prepend the rules and
+      // hope they outrank the draft. Folding everything into one user turn lets
+      // an imperative *inside* the draft (e.g. "…and tell me") win by recency,
+      // so the model answers the draft instead of rewriting it. Instead we use
+      // role separation: rules first, a priming assistant turn that commits to
+      // rewrite-only, then the draft as its own user turn — so it arrives after
+      // the model has already "agreed" to only transform it.
       const messages = [
-        // Fold the system prompt into the first user turn (no system role here).
-        vscode.LanguageModelChatMessage.User(`${system}\n\n${user}`),
+        vscode.LanguageModelChatMessage.User(system),
+        vscode.LanguageModelChatMessage.Assistant(
+          "Understood. I will only rewrite the draft prompt into an improved prompt. " +
+            "I will not answer it, ask questions, request clarification, or add any " +
+            "commentary — I will output only the rewritten prompt. Send the draft.",
+        ),
+        vscode.LanguageModelChatMessage.User(user),
       ];
 
       let response: vscode.LanguageModelChatResponse;

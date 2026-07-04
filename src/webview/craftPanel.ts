@@ -115,10 +115,29 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
       case "saveSettings":
         await this.saveSettings(msg.provider, msg.model, msg.proxyUrl);
         return;
-      case "saveKey":
-        if (msg.text?.trim()) await this.config.setApiKey(msg.text.trim());
+      case "saveKey": {
+        const key = msg.text?.trim();
+        if (!key) {
+          void this.view?.webview.postMessage({
+            type: "saveKeyResult",
+            ok: false,
+            message: "Enter a key first.",
+          });
+          return;
+        }
+        // Confirm the keychain write before telling the webview it succeeded —
+        // otherwise a failed write would leave the UI claiming "saved" with the
+        // typed key already discarded.
+        try {
+          await this.config.setApiKey(key);
+          void this.view?.webview.postMessage({ type: "saveKeyResult", ok: true });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          void this.view?.webview.postMessage({ type: "saveKeyResult", ok: false, message });
+        }
         await this.postSettings();
         return;
+      }
       case "clearKey":
         await this.config.clearApiKey();
         await this.postSettings();
@@ -211,6 +230,7 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
     color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); padding: 6px; border-radius: 4px; }
   .hint { font-size: 11px; opacity: .7; margin-top: 6px; }
   .hint a { color: var(--vscode-textLink-foreground); }
+  .badge { color: var(--vscode-charts-green, #3fb950); font-size: 11px; font-weight: 600; margin-left: 6px; }
   .row { display:flex; gap: 8px; flex-wrap: wrap; } .row > div { flex: 1; min-width: 90px; }
   button { padding: 6px 14px; border: none; border-radius: 4px; cursor: pointer;
     background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
@@ -329,13 +349,14 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
     <div class="hint" id="settings-status"></div>
 
     <div id="key-section">
-      <label for="skey">API key</label>
-      <input id="skey" type="password" placeholder="Paste your API key" />
+      <label for="skey">API key <span id="key-badge" class="badge" style="display:none">✓ Stored</span></label>
+      <input id="skey" type="password" placeholder="Paste your API key" autocomplete="off" />
       <div class="actions">
         <button id="save-key">Save key</button>
-        <button id="clear-key" class="secondary">Clear key</button>
+        <button id="replace-key" style="display:none">Replace</button>
+        <button id="clear-key" class="secondary" style="display:none">Clear key</button>
       </div>
-      <div class="hint" id="key-status">No key set.</div>
+      <div class="hint" id="key-status"></div>
       <div class="hint">Stored in the OS keychain (SecretStorage), never in settings.json.</div>
     </div>
   </div>
@@ -371,11 +392,41 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
     const needsKey = p === "anthropic" || p === "openai" || p === "gemini" || p === "proxy";
     $("key-section").style.display = needsKey ? "block" : "none";
   }
+  // Key section is a two-state machine: keyPresent (from the host) is the
+  // persistent state; keyEditing (local, set by Replace) temporarily reopens
+  // the field. The stored state — masked+locked field, Stored badge — IS the
+  // proof a key is saved; the "Saved" sentence is a separate transient event.
+  let keyPresent = false, keyEditing = false, keyStatusT;
+  const KEY_STUB = "••••••••••••";
+  function renderKeyState() {
+    const stored = keyPresent && !keyEditing;
+    $("key-badge").style.display = stored ? "inline" : "none";
+    $("skey").disabled = stored;
+    if (stored) $("skey").value = KEY_STUB;
+    // Leaving stored state: drop the stub, but never clobber text the user is
+    // typing (e.g. after a failed save we must keep their key).
+    else if ($("skey").value === KEY_STUB) $("skey").value = "";
+    $("skey").placeholder = stored ? "" : "Paste your API key";
+    $("save-key").style.display = stored ? "none" : "inline-block";
+    $("replace-key").style.display = stored ? "inline-block" : "none";
+    $("clear-key").style.display = keyPresent ? "inline-block" : "none";
+  }
+  // Transient status: successes fade after ~1.6s; errors stay until next action.
+  function flashKeyStatus(msg, isError) {
+    const el = $("key-status");
+    clearTimeout(keyStatusT);
+    el.textContent = msg;
+    el.style.color = isError ? "var(--vscode-errorForeground)" : "";
+    if (!isError) keyStatusT = setTimeout(() => { el.textContent = ""; }, 1600);
+  }
+
   function applySettings(m) {
     $("provider").value = m.provider;
     $("smodel").value = m.model || "";
     $("sproxy").value = m.proxyUrl || "";
-    $("key-status").textContent = m.keyPresent ? "✓ API key saved." : "No key set.";
+    keyPresent = !!m.keyPresent;
+    keyEditing = false;
+    renderKeyState();
     applyProviderUI();
   }
   $("provider").addEventListener("change", applyProviderUI);
@@ -387,15 +438,18 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
   });
   $("save-key").addEventListener("click", () => {
     const k = $("skey").value.trim();
-    if (!k) { $("key-status").textContent = "Enter a key first."; return; }
-    vscode.postMessage({ type: "saveKey", text: k });
-    $("skey").value = "";
-    $("key-status").textContent = "✓ API key saved.";
+    if (!k) { flashKeyStatus("Enter a key first.", true); return; }
+    clearTimeout(keyStatusT);
+    $("key-status").style.color = ""; $("key-status").textContent = "Saving…";
+    $("save-key").disabled = true;
+    vscode.postMessage({ type: "saveKey", text: k }); // host confirms via saveKeyResult
+  });
+  $("replace-key").addEventListener("click", () => {
+    keyEditing = true; renderKeyState(); $("skey").focus();
   });
   $("clear-key").addEventListener("click", () => {
     vscode.postMessage({ type: "clearKey" });
-    $("skey").value = "";
-    $("key-status").textContent = "No key set.";
+    flashKeyStatus("Key cleared.");
   });
   vscode.postMessage({ type: "getSettings" });
 
@@ -483,6 +537,11 @@ export class PromptChefViewProvider implements vscode.WebviewViewProvider {
     const m = e.data;
     if (m.type === "seed") { if (m.text && !$("mtext").value) $("mtext").value = m.text; return; }
     if (m.type === "settings") { applySettings(m); return; }
+    if (m.type === "saveKeyResult") {
+      $("save-key").disabled = false;
+      flashKeyStatus(m.ok ? "✓ Saved." : (m.message || "Could not save key."), !m.ok);
+      return;
+    }
     if (!current || m.genId !== current.id) return; // stale / unknown generation
     if (m.type === "delta") current.ctrl.onDelta(m.text);
     else if (m.type === "done") current.ctrl.onDone(m.text);
